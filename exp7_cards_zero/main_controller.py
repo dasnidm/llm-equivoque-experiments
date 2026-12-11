@@ -94,15 +94,20 @@ class BackupThread(threading.Thread):
                 return
 
 
-def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', concurrency=42):
+def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', concurrency=42, *,
+               run_id=RUN_ID, assignment_path=ASSIGNMENTS, assignment_sha=ASSIGNMENTS_SHA,
+               assignment_loader=load, board_branch=BOARD, raw_branch=RAW_BRANCH,
+               control_path='control.json', dashboard_factory=Dashboard, render_board=render,
+               preflight_model='gpt-6-astra', backup_factory=PrivateGitBackup, profile_extra=None):
     root=Path(root).resolve();dashboard_repo=Path(dashboard_repo).resolve();catalog=Path(catalog).resolve()
     if root.exists():raise FileExistsError('Run directory exists; explicit recovery is required')
     if concurrency != 42:raise ValueError('The initial main profile uses 42 independent sessions')
-    trials=load(ASSIGNMENTS,ASSIGNMENTS_SHA)
+    trials=assignment_loader(assignment_path,assignment_sha)
+    wave_sizes=Counter(t['stage'] for t in trials)
     slugs={m.get('slug') for m in json.loads(catalog.read_text()).get('models',[])}
     if not {t['model'] for t in trials}<=slugs:raise ValueError('Model catalog incomplete')
     metadata=verify_private_repository(RAW)
-    if not probe(binary,catalog)['no_tool_isolation_passed']:
+    if not probe(binary,catalog,model=preflight_model)['no_tool_isolation_passed']:
         raise RuntimeError('CLI tool-isolation preflight failed')
     disk_guard(root.parent)
     root.mkdir(parents=True,mode=0o700)
@@ -111,25 +116,27 @@ def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', con
     version=subprocess.check_output(['git','-C',str(REPO),'rev-parse','HEAD'],text=True).strip()
     dirty=subprocess.check_output(['git','-C',str(REPO),'status','--porcelain','--untracked-files=no'],text=True)
     if dirty:raise RuntimeError('Tracked source changed after freeze')
-    profile={'run_id':RUN_ID,'source_commit':version,'assignments_sha256':ASSIGNMENTS_SHA,
+    profile={'run_id':run_id,'source_commit':version,'assignments_sha256':assignment_sha,
              'catalog_sha256':sha(frozen_catalog),'private_repository_id':metadata['id'],
-             'raw_branch':RAW_BRANCH,'concurrency':concurrency,'waves':[4200,4200],
+             'raw_branch':raw_branch,'concurrency':concurrency,'waves':[wave_sizes['wave-1'],wave_sizes['wave-2']],
              'rate_limit':None,'max_retries':None,'protocol':ZeroCardProtocol.protocol_id}
+    if profile_extra:
+        profile.update(profile_extra)
     profile_bytes=(json.dumps(profile,sort_keys=True,separators=(',',':'))+'\n').encode()
     freeze=hashlib.sha256(profile_bytes).hexdigest()
     (root/'profile.json').write_bytes(profile_bytes)
     db=StatusDB(root/'status.sqlite',trials)
-    backup=PrivateGitBackup(root/'backup.git','https://github.com/'+RAW+'.git',RAW_BRANCH)
+    backup=backup_factory(root/'backup.git','https://github.com/'+RAW+'.git',raw_branch)
     wrapper=make_wrapper(root,binary)
     transport=QueuedRetryTransport(timeout=180,codex_binary=str(wrapper),catalog_path=frozen_catalog)
-    dashboard=Dashboard(dashboard_repo)
-    control=RemoteControl(REMOTE,BOARD,root/'control.git',RUN_ID)
+    dashboard=dashboard_factory(dashboard_repo)
+    control=RemoteControl(REMOTE,board_branch,root/'control.git',run_id,control_path)
     backup_worker=BackupThread(root,db,backup,metadata['id'])
     state={'text':'준비 완료','done':False,'dashboard_error':None}
     # Publish a runnable control only after every read-only preflight succeeds.
     dashboard.sync()
-    (dashboard_repo/'control.json').write_text(json.dumps({'run_id':RUN_ID,'stop':False,'reason':'user authorized main run'})+'\n')
-    dashboard.git('add','control.json');dashboard.git('commit','-q','-m','Enable experiment 7 main run');dashboard.git('push','-q')
+    (dashboard_repo/control_path).write_text(json.dumps({'run_id':run_id,'stop':False,'reason':'user authorized run'})+'\n')
+    dashboard.git('add','--',control_path);dashboard.git('commit','-q','-m','Enable experiment 7 main run');dashboard.git('push','-q')
     if not control.check_once():raise RuntimeError('Remote board has STOP set')
 
     def before_send():
@@ -144,18 +151,22 @@ def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', con
                 pass
             time.sleep(2)
     transport.before_send=before_send
-    budget=CallBudget(root/'budget.json',RUN_ID,8400*34)
+    budget=CallBudget(root/'budget.json',run_id,len(trials)*34)
     backup_worker.start()
+    stop_updates=threading.Event()
     def publish_loop():
         while not state['done']:
-            try:dashboard.publish(render(db,transport,state['text'],backup_worker.error))
+            try:dashboard.publish(render_board(db,transport,state['text'],backup_worker.error))
             except Exception as exc:state['dashboard_error']=type(exc).__name__
-            time.sleep(30)
-        try:dashboard.publish(render(db,transport,state['text'],backup_worker.error))
+            stop_updates.wait(30)
+        try:dashboard.publish(render_board(db,transport,state['text'],backup_worker.error))
         except Exception as exc:state['dashboard_error']=type(exc).__name__
     publisher=threading.Thread(target=publish_loop,daemon=True,name='public-dashboard')
     # Require first confirmed public snapshot before opening the model queue.
-    dashboard.publish(render(db,transport,'실행 준비',None))
+    dashboard.publish(render_board(db,transport,'실행 준비',None))
+    atomic_json(root/'launch-receipt.json',{'at':datetime.now(timezone.utc).isoformat(),
+                'run_id':run_id,'pid':os.getpid(),'total':len(trials),'concurrency':concurrency,
+                'dashboard_commit':dashboard.git('rev-parse','HEAD')})
     publisher.start()
 
     def finish_terminal(trial,state_one):
@@ -202,6 +213,9 @@ def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', con
         atomic_json(root/'progress.json',{'updated_at':datetime.now(timezone.utc).isoformat(),
                     'state':state['text'],'finished':len(done),'held':len(held),'active':len(active),
                     'exceptions':len(errors),'backup_error':backup_worker.error,
+                    'successful_turns':transport.attempt_counts['success'],
+                    'rpc_429':transport.attempt_counts['rpc_429'],
+                    'requeued':transport.attempt_counts['requeued'],
                     'dashboard_error':state['dashboard_error']})
 
     try:
@@ -215,15 +229,24 @@ def controller(root, dashboard_repo, catalog, binary='/opt/codex/bin/codex', con
             while db.pending():
                 if backup_worker.error:raise RuntimeError('Private backup requires reconciliation')
                 backup_worker.wake.set();time.sleep(3)
-            if len(done)!=4200 or any(x.get('status') not in ('complete','failed') for x in done):
+            if len(done)!=wave_sizes[wave] or any(x.get('status') not in ('complete','failed') for x in done):
                 raise RuntimeError('Wave has unresolved trials')
-        state['text']='수집 완료'
+        completed=Counter()
+        failed=Counter()
+        for _,_,_,wave,status,n in db.counts():
+            if status=='complete':completed[wave]+=n
+            elif status=='failed':failed[wave]+=n
+        state['text']='수집 및 원본 백업 완료' if not failed else '수집 종료 · 실패 기록 포함'
+        atomic_json(root/'completion.json',{'at':datetime.now(timezone.utc).isoformat(),
+                    'run_id':run_id,'verified_completed':dict(completed),
+                    'archived_failed':dict(failed),'raw_head':backup.parent})
+        progress(done,[],{},errors)
     except Exception as exc:
         state['text']='중단 — 기록 확인 필요'
         atomic_json(root/'controller-error.json',{'type':type(exc).__name__,'at':datetime.now(timezone.utc).isoformat()})
         raise
     finally:
-        state['done']=True;backup_worker.stopping.set();backup_worker.wake.set()
+        state['done']=True;stop_updates.set();backup_worker.stopping.set();backup_worker.wake.set()
         if not transport.held_processes:transport.close()
         publisher.join(timeout=40)
 

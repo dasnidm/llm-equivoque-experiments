@@ -263,7 +263,7 @@ class QueuedRetryTransport(native.PersistentTransport):
                 deadline = started + self.timeout
                 with (attempt/'rpc-sent.jsonl').open('xb') as sent, (attempt/'rpc-received.jsonl').open('xb') as received:
                     if c.thread_id is None:
-                        c.rpc('initialize', {'clientInfo': {'name':'codex_exec','version':'0.159.0-alpha.3'},
+                        c.rpc('initialize', {'clientInfo': {'name':'codex_exec','version':native.SUPPORTED_CLI_VERSION.split(maxsplit=1)[1]},
                                             'capabilities': {'experimentalApi': True}}, deadline, sent, received, messages)
                         c.send({'method':'initialized'}, sent)
                         config = {k: json.loads(v) for k,v in (x.split('=',1) for x in overrides(system_path,trial['effort'])[1::2])}

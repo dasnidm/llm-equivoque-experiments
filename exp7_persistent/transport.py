@@ -21,7 +21,7 @@ import tomllib
 from equivoque.transport import overrides, provider_schema
 from exp7_pre.transport import digest, subject_directory, HOST_DISABLED_NOTICE
 
-SUPPORTED_CLI_VERSION = 'codex-cli 0.159.0-alpha.3'
+SUPPORTED_CLI_VERSION = 'codex-cli 0.177.1'
 
 
 def _write(path, value):
@@ -368,7 +368,7 @@ class PersistentTransport:
             messages = []
             with (attempt / 'rpc-sent.jsonl').open('xb') as sent, (attempt / 'rpc-received.jsonl').open('xb') as received:
                 if conversation.thread_id is None:
-                    conversation.rpc('initialize', {'clientInfo': {'name': 'codex_exec', 'version': '0.159.0-alpha.3'},
+                    conversation.rpc('initialize', {'clientInfo': {'name': 'codex_exec', 'version': SUPPORTED_CLI_VERSION.split(maxsplit=1)[1]},
                                      'capabilities': {'experimentalApi': True}}, deadline, sent, received, messages)
                     conversation.send({'method': 'initialized'}, sent)
                     config = {k: json.loads(v) for k, v in (entry.split('=', 1) for entry in overrides(system_path, trial['effort'])[1::2])}
